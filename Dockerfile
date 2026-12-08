@@ -7,7 +7,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py udp_probe.py ./
+COPY app.py udp_probe.py gro_selftest.py ./
 COPY templates ./templates
 
 EXPOSE 8080

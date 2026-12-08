@@ -94,6 +94,79 @@
     <div id="error" hidden></div>
   </div>
 
+  <h2 style="margin-top:34px;">UDP_GRO 合并接收自检（回环实发）</h2>
+  <p class="sub">
+    接收端启用 UDP_GRO，在 127.0.0.1 上实发普通 UDP 包与用 UDP_SEGMENT 发送的分段批
+    （每批最后一段刻意较短），按 recvmsg 返回的 UDP_GRO 控制信息（gso_size）把合并记录
+    切回逐包，再对着实发清单核对每个编号与长度。正文（MSG_TRUNC）或控制信息（MSG_CTRUNC）
+    被截断时，整次读取记为截断并跳过其中的包，继续核对后面完整收到的包。只有确实收到合并
+    记录且整份清单全部吻合才算通过；内核不支持时给出无法实测的提示。
+  </p>
+  <div class="panel">
+    <div id="gro-support" class="meta" style="margin:0 0 12px;"></div>
+    <form id="gro-form">
+      <label>普通 UDP 包数量
+        <input type="number" name="gro_plain_count" min="1" max="10000" value="{{ gro_defaults.plain_count }}" required>
+      </label>
+      <label>UDP_SEGMENT 批数
+        <input type="number" name="gro_batch_count" min="1" max="1000" value="{{ gro_defaults.gso_batch_count }}" required>
+      </label>
+      <label>每批满长段数
+        <input type="number" name="gro_segments" min="2" max="32" value="{{ gro_defaults.gso_segments }}" required>
+      </label>
+      <label>满长段长度 gso_size（字节）
+        <input type="number" name="gro_seg_bytes" min="24" max="60000" value="{{ gro_defaults.gso_seg_bytes }}" required>
+      </label>
+      <label>每批末段长度（字节，须短于满长段）
+        <input type="number" name="gro_last_bytes" min="16" max="60000" value="{{ gro_defaults.gso_last_bytes }}" required>
+      </label>
+      <label>单次接收正文缓冲上限（字节）
+        <input type="number" name="gro_recv_buf_bytes" min="64" max="65535" value="{{ gro_defaults.recv_buf_bytes }}" required>
+      </label>
+      <label>单次接收控制缓冲上限（字节，0 可制造 MSG_CTRUNC）
+        <input type="number" name="gro_ctrl_buf_bytes" min="0" max="4096" value="{{ gro_defaults.ctrl_buf_bytes }}" required>
+      </label>
+      <div class="hint">
+        普通包长度自动取 gso_size−60（{{ gro_defaults.gso_seg_bytes - 60 }} 字节，随满长段联动），
+        与分段长度不同，保证普通包冲掉正在累积的 GRO 合并、单独成读。
+        排空静默窗口 300 ms、
+        超时 10 s。把正文缓冲调到小于一条合并记录、或把控制缓冲设为 0，可制造截断读取以验证「截断后续收」。
+      </div>
+      <div class="actions">
+        <button id="gro-run-btn" type="submit">开始 UDP_GRO 自检</button>
+        <span id="gro-status">等待运行</span>
+      </div>
+    </form>
+    <div id="gro-error" class="evil" hidden style="margin-top:12px; white-space:pre-wrap;"></div>
+  </div>
+
+  <div id="gro-output" hidden>
+    <div class="panel">
+      <div class="verdict" id="gro-verdict"></div>
+      <table style="margin-top:14px;">
+        <tbody id="gro-summary"></tbody>
+      </table>
+      <h3 style="font-size:14px; color:var(--muted); margin:16px 0 6px;">判定条件</h3>
+      <div id="gro-conditions"></div>
+      <h3 style="font-size:14px; color:var(--muted); margin:16px 0 6px;">逐次接收记录（按系统调用顺序）</h3>
+      <div style="overflow:auto; max-height:360px;">
+        <table>
+          <thead>
+            <tr>
+              <th>第几次读取</th><th>类型</th><th>正文长度</th><th>gso_size</th>
+              <th>还原包数</th><th>flags</th><th>说明</th>
+            </tr>
+          </thead>
+          <tbody id="gro-reads"></tbody>
+        </table>
+      </div>
+      <h3 style="font-size:14px; color:var(--muted); margin:16px 0 6px;">已核对编号与长度</h3>
+      <div class="meta" id="gro-seqs" style="white-space:pre-wrap; max-height:220px; overflow:auto;"></div>
+      <h3 style="font-size:14px; color:var(--muted); margin:16px 0 6px;">原始结果</h3>
+      <pre id="gro-raw" style="overflow:auto; max-height:300px; margin:0; color:var(--muted); font-size:12px;"></pre>
+    </div>
+  </div>
+
   <div id="output" hidden>
     <h2>各档实测结果</h2>
     <div class="panel">
@@ -219,6 +292,122 @@ form.addEventListener('submit', async (ev) => {
     statusEl.textContent = '失败';
   } finally {
     btn.disabled = false;
+  }
+});
+
+/* ---------- UDP_GRO self-test ---------- */
+const groForm = document.getElementById('gro-form');
+const groBtn = document.getElementById('gro-run-btn');
+const groStatus = document.getElementById('gro-status');
+const groError = document.getElementById('gro-error');
+const groOutput = document.getElementById('gro-output');
+
+function renderGroSupport(s) {
+  const el = document.getElementById('gro-support');
+  if (s.supported) {
+    el.innerHTML = '<span class="good">本环境支持 UDP_GRO 接收与 UDP_SEGMENT 发送，可以实测。</span>';
+  } else {
+    const reasons = [s.gro_note, s.gso_note].filter(Boolean).join('；');
+    el.innerHTML = '<span class="evil">本环境无法实测 UDP_GRO：</span>' + reasons
+      + '。需要内核 ≥ 5.0 且回环/网卡具备 GRO/GSO 能力；仍可提交自检，后端会再次探测并返回「无法实测」结论。';
+  }
+}
+renderGroSupport({{ gro_support | tojson }});
+
+function renderGro(r) {
+  const verdict = document.getElementById('gro-verdict');
+  if (!r.supported) {
+    verdict.className = 'verdict fail';
+    verdict.innerHTML = `<div class="big">无法实测</div><div>${r.conclusion}</div>`;
+    document.getElementById('gro-summary').innerHTML = '';
+    document.getElementById('gro-conditions').innerHTML = '';
+    document.getElementById('gro-reads').innerHTML = '';
+    document.getElementById('gro-seqs').textContent = '';
+    document.getElementById('gro-raw').textContent = JSON.stringify(r, null, 2);
+    groOutput.hidden = false;
+    return;
+  }
+  verdict.className = 'verdict ' + (r.passed ? 'pass' : 'fail');
+  verdict.innerHTML = `<div class="big">${r.passed ? '自检通过' : '自检未通过'}</div><div>${r.conclusion}</div>`;
+
+  const summaryRows = [
+    ['接收系统调用次数（recvmsg）', r.recv_syscalls],
+    ['其中 UDP_GRO 合并记录', r.coalesced_records],
+    ['其中普通记录', r.plain_records],
+    ['截断读取次数（整笔跳过）', r.truncated_reads],
+    ['— 正文截断 MSG_TRUNC', r.truncated_payload_reads],
+    ['— 控制信息截断 MSG_CTRUNC', r.truncated_control_reads],
+    ['实发清单包数', r.manifest_total],
+    ['实际发送段数', r.sent_segments],
+    ['已核对吻合包数', r.verified_packets],
+    ['核对不符包数', r.mismatch_packets],
+    ['清单外多余包', r.unexpected_packets],
+    ['发送错误数', r.send_errors.length],
+    ['排空超时', r.drain_timed_out ? '是' : '否'],
+    ['耗时（ms）', r.elapsed_ms],
+  ];
+  document.getElementById('gro-summary').innerHTML = summaryRows.map(([k, v]) =>
+    `<tr><th style="text-align:left; width:46%;">${k}</th><td>${typeof v === 'number' ? num(v) : v}</td></tr>`
+  ).join('');
+
+  document.getElementById('gro-conditions').innerHTML = (r.conditions || []).map(c => `
+    <div class="cond">
+      <span class="tag ${c.ok ? 'ok' : 'bad'}">${c.ok ? '满足' : '不足'}</span>
+      <span class="txt"><strong>${c.name}</strong><span>${c.detail}</span></span>
+    </div>`).join('');
+
+  document.getElementById('gro-reads').innerHTML = r.reads.map(rd => {
+    const restored = rd.restored.map(p =>
+      `#${p.seq}(${p.kind === 'gso' ? '分段' : '普通'}, ${p.actual_length}B)`
+      + (p.ok ? '' : ` <span class="evil">✗ ${p.detail}</span>`)).join('，');
+    const note = rd.note || restored || '—';
+    const trunc = rd.truncated_payload || rd.truncated_control;
+    return `<tr${trunc ? ' style="background:#3a2323;"' : ''}>
+      <td>${rd.read_index + 1}</td>
+      <td>${rd.coalesced ? '<span class="good">GRO 合并</span>' : '普通'}</td>
+      <td>${num(rd.payload_len)}</td>
+      <td>${rd.gso_size == null ? '—' : rd.gso_size}</td>
+      <td>${rd.restored.length}</td>
+      <td>0x${rd.flags.toString(16)}</td>
+      <td style="text-align:left; white-space:normal;">${note}</td>
+    </tr>`;
+  }).join('');
+
+  const seqText = r.verified_seqs.length
+    ? `已核对编号（${r.verified_seqs.length} 个，按接收顺序）：\n`
+      + r.verified_seqs.map(s => `#${s}=${r.verified_lengths[String(s)]}B`).join('  ')
+    : '（无已核对包）';
+  document.getElementById('gro-seqs').textContent = seqText
+    + (r.mismatches.length ? '\n\n不符明细：\n' + r.mismatches.join('\n') : '')
+    + (r.send_errors.length ? '\n\n发送错误：\n' + r.send_errors.join('\n') : '');
+
+  document.getElementById('gro-raw').textContent = JSON.stringify(r, null, 2);
+  groOutput.hidden = false;
+}
+
+groForm.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  groError.hidden = true;
+  groBtn.disabled = true;
+  groOutput.hidden = true;
+  groStatus.textContent = '正在回环实发并逐包核对，请稍候…';
+  const body = Object.fromEntries(new FormData(groForm).entries());
+  try {
+    const resp = await fetch('/api/gro/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json();
+    if (!resp.ok || data.error) throw new Error(data.error || `HTTP ${resp.status}`);
+    renderGro(data);
+    groStatus.textContent = '完成 · ' + new Date().toLocaleTimeString('zh-CN');
+  } catch (err) {
+    groError.textContent = '自检失败：' + err.message;
+    groError.hidden = false;
+    groStatus.textContent = '失败';
+  } finally {
+    groBtn.disabled = false;
   }
 });
 </script>
